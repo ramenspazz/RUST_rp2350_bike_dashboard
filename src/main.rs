@@ -212,7 +212,7 @@ fn main() -> ! {
         .start()
         .write_next(tach_b);
     let mut tach = tach_pio::DigitalTach::new(tach_pio::ACTIVE_HIGH, tach_pio::EVENTS_PER_REV);
-    let mut rpm = 0.0f64;
+    let mut rpm = 0.0_f64;
 
     let tile = singleton!(: dash_lib::TileBuffer = dash_lib::TileBuffer::new()).unwrap();
     let rx_scratch = singleton!(: u8 = 0).unwrap();
@@ -258,6 +258,7 @@ fn main() -> ! {
 
     let mut trip_meter_reading: u64 = 0; // this stores the current odometer reading in before writing in milimeters
     let mut odometer_delta: u64 = 0; // the current delta to add before updating
+    let mut previous_count = dash_lib::wheel_snapshot().get_count();
     // Begin capture only after all blocking initialization is complete.
     tach_pio::clear_startup_stall();
     let _running_tach_sm = tach_sm.start();
@@ -328,12 +329,14 @@ fn main() -> ! {
         if now_us >= next_frame_us {
             let wheel = dash_lib::wheel_snapshot();
             let sample_now_us = delay.get_counter().ticks();
-            let (speed_kph, pulse_dt) = dash_lib::wheel_speed(wheel, sample_now_us);
-
-            if pulse_dt > dash_lib::MIN_PULSE_TIME_US && pulse_dt <  dash_lib::MAX_PULSE_TIME_US {
+            let new_pulses = wheel.get_count().wrapping_sub(previous_count);
+            previous_count = wheel.get_count();
+            let speed_kph = dash_lib::wheel_speed(wheel, sample_now_us);
+// TODO: fix this not to use dt, but instead use a true/false validated pulse state
+            if new_pulses > 0 {
                 // add milimeters to the total delta, m * 1_000 mm / m = mm
-                odometer_delta += ((1_000.0 * WHEEL_CIRCUMFERENCE_M) / dash_lib::WHEEL_PULSES_PER_REV) as u64;
-                trip_meter_reading += ((1_000.0 * WHEEL_CIRCUMFERENCE_M) / dash_lib::WHEEL_PULSES_PER_REV) as u64;
+                odometer_delta += new_pulses * ((1_000.0 * WHEEL_CIRCUMFERENCE_M) / dash_lib::WHEEL_PULSES_PER_REV) as u64;
+                trip_meter_reading += new_pulses * ((1_000.0 * WHEEL_CIRCUMFERENCE_M) / dash_lib::WHEEL_PULSES_PER_REV) as u64;
             }
             if odometer_delta >= 100_000 {
                 // this is adding 100 meters or more to the odometer reading and calls a write to memory

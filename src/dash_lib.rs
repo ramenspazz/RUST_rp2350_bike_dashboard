@@ -129,37 +129,50 @@ impl PulseState {
         }
     }
 
-    fn record(&mut self, now_us: u64, timeout_us: u64) {
-        self.period_us = self.last_us.and_then(|last| {
-            let dt = now_us - last;
-            if dt > 0 && dt < timeout_us {
-                Some(dt)
-            } else {
-                None
+    fn record(
+        &mut self,
+        now_us: u64,
+        min_pulse_time_us: u64,
+        max_pulse_timeout_us: u64,
+    ) {
+        let dt = self.last_us.map(|last| now_us - last);
+
+        if let Some(dt) = dt {
+            if dt <= min_pulse_time_us {
+                return;
             }
-        });
+        }
+
+        self.period_us = dt.filter(|&dt| dt < max_pulse_timeout_us);
         self.last_us = Some(now_us);
         self.count = self.count.wrapping_add(1);
     }
 
-    fn fresh_period(&self, now_us: u64, timeout_us: u64, min_time: u64) -> Option<u64> {
+    fn fresh_period(
+        &self,
+        now_us: u64,
+        min_pulse_time_us: u64,
+        max_pulse_timeout_us: u64
+    ) -> Option<u64> {
         match (self.last_us, self.period_us) {
-            (Some(last), Some(dt)) if dt > min_time && now_us - last < timeout_us => Some(dt),
+            (Some(last), Some(dt)) if dt > min_pulse_time_us && now_us - last < max_pulse_timeout_us => Some(dt),
             _ => None,
         }
     }
+    
+    pub(crate) fn get_count(&self) -> u64 {
+        self.count
+    }
+
+    
 }
 
-pub(crate) fn wheel_speed(state: PulseState, now_us: u64) -> (f64, u64) {
-    let return_value = state.fresh_period(now_us, MAX_PULSE_TIME_US,MIN_PULSE_TIME_US);
-    (
-        return_value
-            .map_or(0.0, |dt| {
-                3_600_000.0 * WHEEL_CIRCUMFERENCE_M / (WHEEL_PULSES_PER_REV * dt as f64)
-            }),
-        return_value
-            .map_or(0, |dt| { dt })
-    )
+pub(crate) fn wheel_speed(state: PulseState, now_us: u64) -> f64 {
+    let return_value = state.fresh_period(now_us, MIN_PULSE_TIME_US, MAX_PULSE_TIME_US);
+    return_value
+        .map_or(0.0, |dt| {
+            3_600_000.0 * WHEEL_CIRCUMFERENCE_M / (WHEEL_PULSES_PER_REV * dt as f64)
+        })
 }
 
 type HallPin = Pin<Gpio22, FunctionSio<SioInput>, PullUp>;
@@ -197,7 +210,7 @@ fn IO_IRQ_BANK0() {
             if capture.hall.interrupt_status(GpioInterrupt::EdgeLow) {
                 capture.hall.clear_interrupt(GpioInterrupt::EdgeLow);
                 let now_us = capture.timer.get_counter().ticks();
-                capture.wheel.record(now_us, MAX_PULSE_TIME_US);
+                capture.wheel.record(now_us, MIN_PULSE_TIME_US, MAX_PULSE_TIME_US);
             }
         }
     });
@@ -209,7 +222,7 @@ pub(crate) fn wheel_snapshot() -> PulseState {
             .borrow(cs)
             .borrow()
             .as_ref()
-            .map_or(PulseState::new(), |capture| capture.wheel)
+            .map_or(PulseState::new(), |capture: &Capture| capture.wheel)
     })
 }
 
@@ -408,9 +421,9 @@ impl StaticGeometry {
 
 pub(crate) struct PulseDetector {
     armed: bool,
+    high: u16,
     last_event: Option<u64>,
     low: u16,
-    high: u16,
     min_gap_samples: u64,
 }
 
