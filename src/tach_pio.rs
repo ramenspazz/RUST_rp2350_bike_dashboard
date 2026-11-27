@@ -71,9 +71,9 @@ impl DigitalTach {
     pub fn rpm(&self) -> f64 {
         self.rpm
     }
-    pub fn pulse_count(&self) -> u64 {
-        self.pulse_count
-    }
+    // pub fn pulse_count(&self) -> u64 {
+    //     self.pulse_count
+    // }
     /// Right-shifting ISR means the OLDEST sample in a full word is bit zero.
     /// This object must persist across words and DMA buffers.
     pub fn process_words(&mut self, words: &[u32]) {

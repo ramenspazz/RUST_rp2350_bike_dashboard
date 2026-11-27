@@ -342,7 +342,7 @@ impl StaticGeometry {
             position: Point::zero(),
         }; 28];
         let test_style_medium = MonoTextStyle::new(&FONT_7X13, Rgb565::WHITE);
-        let test_style_large = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
+        // let test_style_large = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
         const RPM_LABELS: [&str; 11] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"];
         const SPEED_LABELS: [&str; 17] = [
             "0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100", "110", "120", "130",
@@ -419,52 +419,52 @@ impl StaticGeometry {
     }
 }
 
-pub(crate) struct PulseDetector {
-    armed: bool,
-    high: u16,
-    last_event: Option<u64>,
-    low: u16,
-    min_gap_samples: u64,
-}
+// pub(crate) struct PulseDetector {
+//     armed: bool,
+//     high: u16,
+//     last_event: Option<u64>,
+//     low: u16,
+//     min_gap_samples: u64,
+// }
 
-impl PulseDetector {
-    /// creates a pulse detector that operates on a hysterisis principal where aevents are triggered above
-    /// high, then blocked until an event below low is tirggered, allowing another high event.
-    pub(crate) fn new(low: u16, high: u16, min_gap_samples: u64) -> Self {
-        assert!(low < high);
+// impl PulseDetector {
+//     /// creates a pulse detector that operates on a hysterisis principal where aevents are triggered above
+//     /// high, then blocked until an event below low is tirggered, allowing another high event.
+//     pub(crate) fn new(low: u16, high: u16, min_gap_samples: u64) -> Self {
+//         assert!(low < high);
 
-        Self {
-            armed: false, // First observe the signal below `low`.
-            last_event: None,
-            low,
-            high,
-            min_gap_samples,
-        }
-    }
+//         Self {
+//             armed: false, // First observe the signal below `low`.
+//             last_event: None,
+//             low,
+//             high,
+//             min_gap_samples,
+//         }
+//     }
 
-    // Returns the sample index of an accepted pulse.
-    pub(crate) fn feed(&mut self, sample: u16, index: u64) -> Option<u64> {
-        if sample <= self.low {
-            self.armed = true;
-            return None;
-        }
+//     // Returns the sample index of an accepted pulse.
+//     pub(crate) fn feed(&mut self, sample: u16, index: u64) -> Option<u64> {
+//         if sample <= self.low {
+//             self.armed = true;
+//             return None;
+//         }
 
-        if !self.armed || sample < self.high {
-            return None;
-        }
+//         if !self.armed || sample < self.high {
+//             return None;
+//         }
 
-        self.armed = false;
+//         self.armed = false;
 
-        if let Some(previous) = self.last_event {
-            if index - previous < self.min_gap_samples {
-                return None;
-            }
-        }
+//         if let Some(previous) = self.last_event {
+//             if index - previous < self.min_gap_samples {
+//                 return None;
+//             }
+//         }
 
-        self.last_event = Some(index);
-        Some(index)
-    }
-}
+//         self.last_event = Some(index);
+//         Some(index)
+//     }
+// }
 
 // ---- Tiled dashboard renderer ------------------------------------------------
 // Coordinates are screen coordinates, even when the target is a small RAM tile.
