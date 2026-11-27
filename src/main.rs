@@ -1,30 +1,33 @@
 #![no_std]
 #![no_main]
 
-use rp235x_hal::{
-    self as hal,
-    adc::{Adc, AdcPin},
-    clocks::{self, Clock},
-    dma::{bidirectional, double_buffer, DMAExt},
-    gpio::{FunctionI2c,FunctionSpi, PinState,},
-    I2C,
-    pac,
-    singleton,
-    spi::Spi,
-};
+use embedded_graphics::{pixelcolor::Rgb565, prelude::*};
 use embedded_hal::{digital::OutputPin, spi::MODE_0};
 use embedded_hal_bus::spi::ExclusiveDevice;
-use embedded_graphics::{
-    pixelcolor::Rgb565, prelude::*,
-};
 use fugit::RateExtU32;
+use rp235x_hal::{
+    self as hal,
+    clocks::{self, Clock},
+    dma::{bidirectional, double_buffer, DMAExt},
+    gpio::{FunctionI2c, FunctionPio0, FunctionSpi, PinState},
+    pac,
+    pio::{Buffers, PIOBuilder, PIOExt, PinDir, ShiftDirection},
+    singleton,
+    spi::Spi,
+    I2C,
+};
 // use libm as math;
-use mipidsi::{interface::SpiInterface, models::ST7789,
-    options::{ColorInversion, ColorOrder, Orientation, Rotation}, Builder};
+use mipidsi::{
+    interface::SpiInterface,
+    models::ST7789,
+    options::{ColorInversion, ColorOrder, Orientation, Rotation},
+    Builder,
+};
 use panic_halt as _;
 
 mod dash_lib;
 mod qwst_pad;
+mod tach_pio;
 
 /// Tell the Boot ROM about our application
 #[link_section = ".start_block"]
@@ -59,54 +62,9 @@ const USB_POST_DIVIDER_1: u8 = 6;
 const USB_POST_DIVIDER_2: u8 = 5;
 const USB_VCO_FREQ: u32 = 1440;
 const DISPLAY_INTERVAL_US: u64 = 25_000;
-// const DEMO_RPM: f64 = 4500.0;
-const IGNITION_EVENTS_PER_REV: f64 = 1.0;
+use embedded_hal::spi::SpiBus;
 
-const BUFFER_SAMPLES: usize = 8192;
-
-const LOW_THRESHOLD: u16 = 248;  // Approximately 0.2 V
-const HIGH_THRESHOLD: u16 = 496; // Approximately 0.4 V
-const SAMPLE_RATE_HZ: u64 = 500_000;
-const MIN_GAP_SAMPLES: u64 = SAMPLE_RATE_HZ / 1_000;
-
-// Example stopped-engine timeout: 0.5 seconds.
-const RPM_TIMEOUT_SAMPLES: u64 = SAMPLE_RATE_HZ / 2;
-
-// const PATCH_WIDTH: usize = 32;
-// const PATCH_HEIGHT: usize = 32;
-// const PATCH_BYTES: usize = PATCH_WIDTH * PATCH_HEIGHT * 2;
-
-// SPI helper functions
-use core::convert::Infallible;
-use embedded_hal::{
-    spi::SpiBus,
-};
-
-fn _lcd_command<SPI, DC>(
-    spi: &mut SPI,
-    dc: &mut DC,
-    command: u8,
-    arguments: &[u8],
-) -> Result<(), SPI::Error>
-where
-    SPI: SpiBus<u8>,
-    DC: OutputPin<Error = Infallible>,
-{
-    spi.flush()?;
-    dc.set_low().unwrap();
-
-    spi.write(&[command])?;
-    spi.flush()?;
-
-    dc.set_high().unwrap();
-
-    if !arguments.is_empty() {
-        spi.write(arguments)?;
-        spi.flush()?;
-    }
-
-    Ok(())
-}
+use crate::dash_lib::WHEEL_CIRCUMFERENCE_M;
 
 #[rp235x_hal::entry]
 fn main() -> ! {
@@ -166,27 +124,21 @@ fn main() -> ! {
     );
 
     // Timer also provides the capture timestamps.
-    let mut delay =
-        hal::Timer::new_timer0(pac.TIMER0, &mut pac.RESETS, &clocks);
+    let mut delay = hal::Timer::new_timer0(pac.TIMER0, &mut pac.RESETS, &clocks);
 
     // Hardware SPI signals.
     let mosi = pins.gpio19.into_function::<FunctionSpi>();
     let sclk = pins.gpio18.into_function::<FunctionSpi>();
 
+    // GP32 is wheel speed; GP22 is dedicated to the digital RPM input.
     let hall = pins.gpio22.into_pull_up_input();
 
     // Software-controlled display signals.
-    let mut cs = pins
-        .gpio17
-        .into_push_pull_output_in_state(PinState::High);
+    let mut cs = pins.gpio17.into_push_pull_output_in_state(PinState::High);
 
-    let mut dc = pins
-        .gpio16
-        .into_push_pull_output_in_state(PinState::Low);
+    let mut dc = pins.gpio16.into_push_pull_output_in_state(PinState::Low);
 
-    let mut backlight = pins
-        .gpio20
-        .into_push_pull_output_in_state(PinState::Low);
+    let mut backlight = pins.gpio20.into_push_pull_output_in_state(PinState::Low);
 
     // Rust can infer the pin tuple type.
     let mut spi = Spi::<_, _, _, 8>::new(pac.SPI0, (mosi, sclk)).init(
@@ -197,7 +149,7 @@ fn main() -> ! {
     );
 
     // the initialization is inside a scope to free the spi, cs and dc for use with DMA
-    {    
+    {
         // Convert the SPI bus into a device that controls CS.
         // Timer implements Copy: this copies the timer handle.
         let spi_device = ExclusiveDevice::new(&mut spi, &mut cs, delay).unwrap();
@@ -221,71 +173,52 @@ fn main() -> ! {
         display.clear(Rgb565::BLACK).unwrap();
     }
     // display now falls out of scope and no longer exists, but the physical
-    // display is still initialized 
+    // display is still initialized
 
-    const SAMPLE_RATE_HZ: u64 = 500_000;
-
-    // dash_lib::draw_static(&mut display).unwrap();
-    // let mut dashboard = dash_lib::Dashboard::new();
-    // dashboard.update(&mut display, 0.0, DEMO_RPM).unwrap();
     backlight.set_high().unwrap();
 
     dash_lib::start_wheel_capture(hall, delay);
     let mut next_frame_us = delay.get_counter().ticks();
 
-    let mut adc = Adc::new(pac.ADC, &mut pac.RESETS);
+    // GP9 receives an externally driven/pulled-up 0-3.3 V comparator signal.
+    let _tach_pin = pins
+        .gpio9
+        .into_floating_input()
+        .into_function::<FunctionPio0>();
+    let (mut tach_pio_block, sm0, _sm1, _sm2, _sm3) = pac.PIO0.split(&mut pac.RESETS);
+    let program = pio::pio_asm!(".wrap_target", "in pins, 1", ".wrap");
+    let installed = tach_pio_block.install(&program.program).unwrap();
+    let divider = tach_pio::clock_divider(clocks.system_clock.freq().to_Hz());
+    let (mut tach_sm, tach_rx, _tach_tx) = PIOBuilder::from_installed_program(installed)
+        .in_pin_base(9)
+        .in_count(1)
+        .in_shift_direction(ShiftDirection::Right)
+        .autopush(true)
+        .push_threshold(32)
+        .buffers(Buffers::OnlyRx)
+        .clock_divisor_fixed_point(divider, 0)
+        .build(sm0);
+    tach_sm.set_pindirs([(9, PinDir::Input)]);
 
-    let _a0_digital = pins.gpio26.into_floating_input();
-    let mut tach_input =
-        AdcPin::new(pins.gpio40.into_floating_input()).unwrap();
-
-    // If DMA is already split elsewhere, reuse its unused channels.
+    // Split once: channels 0/1 capture tach data; 2/3 transmit display tiles.
     let dma = pac.DMA.split(&mut pac.RESETS);
-
-    // Static storage: these arrays do not occupy the main stack.
-    let buffer_a =
-        singleton!(: [u16; BUFFER_SAMPLES] = [0; BUFFER_SAMPLES])
-            .unwrap();
-
-    let buffer_b =
-        singleton!(: [u16; BUFFER_SAMPLES] = [0; BUFFER_SAMPLES])
-            .unwrap();
-
-    // Configure the FIFO but leave sampling paused until DMA is ready.
-    let mut fifo = adc
-        .build_fifo()
-        .clock_divider(0, 0) // 500 ksps with a 48 MHz ADC clock
-        .set_channel(&mut tach_input)
-        .enable_dma()
-        .start_paused();
-
-    // Prepare A, then queue B before starting the ADC.
-    let mut transfer = double_buffer::Config::new(
-        (dma.ch0, dma.ch1),
-        fifo.dma_read_target(),
-        buffer_a,
-    )
-    .start()
-    .write_next(buffer_b);
-
-    // Persistent detector and measurement state.
-    let mut detector = dash_lib::PulseDetector::new(
-        LOW_THRESHOLD,
-        HIGH_THRESHOLD,
-        MIN_GAP_SAMPLES,
-    );
-
-    let mut sample_index = 0u64;
-    let mut previous_event: Option<u64> = None;
-    let mut pulse_count = 0u64;
+    let tach_a = singleton!(: [u32; tach_pio::BUFFER_WORDS] =
+        [0; tach_pio::BUFFER_WORDS])
+    .unwrap();
+    let tach_b = singleton!(: [u32; tach_pio::BUFFER_WORDS] =
+        [0; tach_pio::BUFFER_WORDS])
+    .unwrap();
+    let mut tach_transfer = double_buffer::Config::new((dma.ch0, dma.ch1), tach_rx, tach_a)
+        .start()
+        .write_next(tach_b);
+    let mut tach = tach_pio::DigitalTach::new(tach_pio::ACTIVE_HIGH, tach_pio::EVENTS_PER_REV);
     let mut rpm = 0.0f64;
 
-    let tile = singleton!(: dash_lib::TileBuffer = dash_lib::TileBuffer::new())
-        .unwrap();
+    let tile = singleton!(: dash_lib::TileBuffer = dash_lib::TileBuffer::new()).unwrap();
     let rx_scratch = singleton!(: u8 = 0).unwrap();
 
     let mut dashboard = dash_lib::Dashboard::new();
-    dashboard.update(0.0, 0.0);
+    dashboard.update(0.0, 0.0, 1234.56); // TODO: later, initialize this with the saved value in storage each start
 
     let first_rect = dashboard.render_next_tile(tile).unwrap();
     cs.set_low().unwrap();
@@ -302,8 +235,14 @@ fn main() -> ! {
     );
     let mut lcd_idle = None;
 
-    let sda = pins.gpio4.into_pull_up_input().into_function::<FunctionI2c>();
-    let scl = pins.gpio5.into_pull_up_input().into_function::<FunctionI2c>();
+    let sda = pins
+        .gpio4
+        .into_pull_up_input()
+        .into_function::<FunctionI2c>();
+    let scl = pins
+        .gpio5
+        .into_pull_up_input()
+        .into_function::<FunctionI2c>();
     let mut pad_bus = I2C::new_controller(
         pac.I2C0,
         sda,
@@ -317,53 +256,28 @@ fn main() -> ! {
     let mut pad_errors = 0u32;
     let mut next_pad_us = delay.get_counter().ticks();
 
-    fifo.resume();
+    let mut trip_meter_reading: u64 = 0; // this stores the current odometer reading in before writing in milimeters
+    let mut odometer_delta: u64 = 0; // the current delta to add before updating
+    // Begin capture only after all blocking initialization is complete.
+    tach_pio::clear_startup_stall();
+    let _running_tach_sm = tach_sm.start();
 
     loop {
-        // Process ADC data only when a buffer is ready.
-        if transfer.is_done() {
-            // Because is_done() returned true, wait() returns immediately.
-            // DMA is already filling the other buffer.
-            let (completed, ongoing) = transfer.wait();
-
-            assert!(!fifo.is_over(), "ADC FIFO overflow");
-
-            for &raw in completed.iter() {
-                assert_eq!(raw & 0x8000, 0, "ADC conversion error");
-
-                let sample = raw & 0x0fff;
-
-                if let Some(event_index) =
-                    detector.feed(sample, sample_index)
-                {
-                    pulse_count = pulse_count.wrapping_add(1);
-
-                    if let Some(previous) = previous_event {
-                        let interval = event_index - previous;
-
-                        rpm = 60.0 * SAMPLE_RATE_HZ as f64
-                            / (interval as f64
-                                * IGNITION_EVENTS_PER_REV);
-                    }
-
-                    previous_event = Some(event_index);
-                }
-
-                sample_index += 1;
-
-                if let Some(previous) = previous_event {
-                    if sample_index - previous >= RPM_TIMEOUT_SAMPLES {
-                        rpm = 0.0;
-                        previous_event = None;
-                    }
-                }
-            }
-
-            // Return the processed buffer before doing display work.
-            transfer = ongoing.write_next(completed);
-
-            // Catch an overrun that happened during processing.
-            assert!(!fifo.is_over(), "ADC FIFO overflow");
+        // Hardware captures GP22 continuously; poll only for completed DMA buffers.
+        if tach_transfer.is_done() {
+            let (completed, ongoing) = tach_transfer.wait();
+            assert!(
+                !tach_pio::capture_stalled(),
+                "Tach PIO RX FIFO stalled: sample timing is invalid"
+            );
+            tach.process_words(completed);
+            // Requeue before input polling or rendering.
+            tach_transfer = ongoing.write_next(completed);
+            assert!(
+                !tach_pio::capture_stalled(),
+                "Tach PIO RX FIFO stalled while processing"
+            );
+            rpm = tach.rpm();
         }
 
         let now_us = delay.get_counter().ticks();
@@ -396,23 +310,17 @@ fn main() -> ! {
             // No catch-up polling burst if a loop iteration ran late.
             next_pad_us = delay.get_counter().ticks() + 10_000;
         }
-        
+
         // Recover LCD resources only when BOTH DMA channels have completed.
         if lcd_transfer.as_ref().is_some_and(|t| t.is_done()) {
-            let (channels, tx, mut spi, rx) =
-                lcd_transfer.take().unwrap().wait();
+            let (channels, tx, mut spi, rx) = lcd_transfer.take().unwrap().wait();
 
             // DMA completion and the last bit leaving SPI are distinct events.
             spi.flush().unwrap();
             cs.set_high().unwrap();
             dashboard.finish_tile();
 
-            lcd_idle = Some((
-                channels,
-                spi,
-                tx.into_buffer(),
-                rx.into_scratch(),
-            ));
+            lcd_idle = Some((channels, spi, tx.into_buffer(), rx.into_scratch()));
         }
 
         // Keep the existing display schedule, but only update dashboard state.
@@ -420,20 +328,39 @@ fn main() -> ! {
         if now_us >= next_frame_us {
             let wheel = dash_lib::wheel_snapshot();
             let sample_now_us = delay.get_counter().ticks();
-            let speed_kmh = dash_lib::wheel_speed(wheel, sample_now_us);
+            let (speed_kph, pulse_dt) = dash_lib::wheel_speed(wheel, sample_now_us);
 
-            dashboard.update(speed_kmh, rpm);
+            if pulse_dt > dash_lib::MIN_PULSE_TIME_US && pulse_dt <  dash_lib::MAX_PULSE_TIME_US {
+                // add milimeters to the total delta, m * 1_000 mm / m = mm
+                odometer_delta += ((1_000.0 * WHEEL_CIRCUMFERENCE_M) / dash_lib::WHEEL_PULSES_PER_REV) as u64;
+                trip_meter_reading += ((1_000.0 * WHEEL_CIRCUMFERENCE_M) / dash_lib::WHEEL_PULSES_PER_REV) as u64;
+            }
+            if odometer_delta >= 100_000 {
+                // this is adding 100 meters or more to the odometer reading and calls a write to memory
+                dashboard.update_overall_odometer(odometer_delta);
+                odometer_delta = 0;
+            }
+
+            // set a value to display for the odo meter rating. This is done so the value can easily be
+            // converted to any units, or display a trip value
+            let display_value = if true {
+                trip_meter_reading
+            }
+            else {
+                dashboard.get_odometer_reading()
+            };
+
+            dashboard.update(speed_kph, rpm, display_value as f64 / 1_000.0);
 
             let finished_us = delay.get_counter().ticks();
             next_frame_us += DISPLAY_INTERVAL_US;
             if next_frame_us <= finished_us {
                 next_frame_us +=
-                    ((finished_us - next_frame_us) / DISPLAY_INTERVAL_US + 1)
-                    * DISPLAY_INTERVAL_US;
+                    ((finished_us - next_frame_us) / DISPLAY_INTERVAL_US + 1) * DISPLAY_INTERVAL_US;
             }
         }
 
-        // Render and launch at most ONE tile, then return to ADC servicing.
+        // Render and launch at most ONE tile, then return to tach DMA servicing.
         if let Some((channels, mut spi, tile, rx_scratch)) = lcd_idle.take() {
             if let Some(rect) = dashboard.render_next_tile(tile) {
                 cs.set_low().unwrap();

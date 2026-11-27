@@ -14,7 +14,7 @@ use rp235x_hal::{
 
 use embedded_graphics::{
     mono_font::{
-        ascii::{FONT_10X20, FONT_6X10},
+        ascii::{FONT_10X20, FONT_6X10, FONT_7X13},
         MonoTextStyle,
     },
     pixelcolor::Rgb565,
@@ -25,12 +25,18 @@ use embedded_graphics::{
 use hal::pac::interrupt;
 use panic_halt as _;
 
-pub(crate) const WHEEL_CIRCUMFERENCE_M: f64 = 2.16; // Calibrate with a loaded wheel rollout.
-pub(crate) const WHEEL_PULSES_PER_REV: f64 = 4.0; // Use 1.0 for one magnet per revolution.
-pub(crate) const MIN_SPEED_KMH: f64 = 1.0;
-pub(crate) const SPEED_TIMEOUT_US: u64 =
-    (3_600_000.0 * WHEEL_CIRCUMFERENCE_M / (WHEEL_PULSES_PER_REV * MIN_SPEED_KMH)) as u64;
-
+pub(crate) const WHEEL_RADIUS: f64 = 0.3016; // meters
+pub(crate) const WHEEL_CIRCUMFERENCE_M: f64 = 2.0 * WHEEL_RADIUS * 3.1415926535897; // units of meters. Calibrate with a loaded wheel rollout.
+// Use a number n written as a float ( because calculations) in the natural numbers N for n magnet(s), meaning n pulse per revolution.
+// TODO: later, this will be changed to a user updatable variable in the menu
+pub(crate) const WHEEL_PULSES_PER_REV: f64 = 1.0; 
+pub(crate) const MIN_SPEED_KPH: f64 = 1.0;
+pub(crate) const MAX_SPEED_KPH: f64 = 160.9; // Kilometes / Hour
+pub(crate) const MAX_PULSE_TIME_US: u64 =
+    (3_600_000.0 * WHEEL_CIRCUMFERENCE_M / (WHEEL_PULSES_PER_REV * MIN_SPEED_KPH)) as u64;
+// this value gives the minimum allowed time for a pulse to register as a valid datum
+pub(crate) const MIN_PULSE_TIME_US: u64 = 
+    (3_600_000.0 * WHEEL_CIRCUMFERENCE_M / (WHEEL_PULSES_PER_REV * MAX_SPEED_KPH)) as u64;
 // speed should be mapped in the range 0-161 KPH. I don't think faster is required on this bike...
 pub(crate) const V_MIN: f64 = 0.0;
 pub(crate) const V_MAX: f64 = 161.0;
@@ -56,6 +62,9 @@ pub(crate) const SPEED_X_OFFSET: i32 = 80;
 pub(crate) const SPEED_Y_OFFSET: i32 = 0;
 pub(crate) const SPEED_TEXT_X: i32 = X_CENTER + SPEED_X_OFFSET;
 pub(crate) const SPEED_TEXT_Y: i32 = Y_CENTER + SPEED_Y_OFFSET;
+pub(crate) const ODOMETER_READING_X: i32 = SPEED_TEXT_X;
+pub(crate) const ODOMETER_READING_Y: i32 = SPEED_TEXT_Y + 16;
+
 
 fn fraction(value: f64, min: f64, max: f64) -> f64 {
     ((value - min) / (max - min)).clamp(0.0, 1.0)
@@ -133,20 +142,24 @@ impl PulseState {
         self.count = self.count.wrapping_add(1);
     }
 
-    fn fresh_period(&self, now_us: u64, timeout_us: u64) -> Option<u64> {
+    fn fresh_period(&self, now_us: u64, timeout_us: u64, min_time: u64) -> Option<u64> {
         match (self.last_us, self.period_us) {
-            (Some(last), Some(dt)) if dt > 0 && now_us - last < timeout_us => Some(dt),
+            (Some(last), Some(dt)) if dt > min_time && now_us - last < timeout_us => Some(dt),
             _ => None,
         }
     }
 }
 
-pub(crate) fn wheel_speed(state: PulseState, now_us: u64) -> f64 {
-    state
-        .fresh_period(now_us, SPEED_TIMEOUT_US)
-        .map_or(0.0, |dt| {
-            3_600_000.0 * WHEEL_CIRCUMFERENCE_M / (WHEEL_PULSES_PER_REV * dt as f64)
-        })
+pub(crate) fn wheel_speed(state: PulseState, now_us: u64) -> (f64, u64) {
+    let return_value = state.fresh_period(now_us, MAX_PULSE_TIME_US,MIN_PULSE_TIME_US);
+    (
+        return_value
+            .map_or(0.0, |dt| {
+                3_600_000.0 * WHEEL_CIRCUMFERENCE_M / (WHEEL_PULSES_PER_REV * dt as f64)
+            }),
+        return_value
+            .map_or(0, |dt| { dt })
+    )
 }
 
 type HallPin = Pin<Gpio22, FunctionSio<SioInput>, PullUp>;
@@ -184,7 +197,7 @@ fn IO_IRQ_BANK0() {
             if capture.hall.interrupt_status(GpioInterrupt::EdgeLow) {
                 capture.hall.clear_interrupt(GpioInterrupt::EdgeLow);
                 let now_us = capture.timer.get_counter().ticks();
-                capture.wheel.record(now_us, SPEED_TIMEOUT_US);
+                capture.wheel.record(now_us, MAX_PULSE_TIME_US);
             }
         }
     });
@@ -202,6 +215,8 @@ pub(crate) fn wheel_snapshot() -> PulseState {
 
 pub(crate) fn _draw_static<D: DrawTarget<Color = Rgb565>>(display: &mut D) -> Result<(), D::Error> {
     let text_style_small = MonoTextStyle::new(&FONT_6X10, Rgb565::WHITE);
+    let text_style_medium = MonoTextStyle::new(&FONT_7X13, Rgb565::WHITE);
+    let text_style_large = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
     let top_left_point = Point::new(X_CENTER - RADIUS as i32, Y_CENTER - RADIUS as i32);
     Circle::new(top_left_point, 2 * RADIUS)
         .into_styled(PrimitiveStyle::with_stroke(Rgb565::WHITE, 2))
@@ -234,7 +249,7 @@ pub(crate) fn _draw_static<D: DrawTarget<Color = Rgb565>>(display: &mut D) -> Re
         if major {
             let mut text = BufWriter::new(&mut text_buffer);
             write!(text, "{}", step / 2).unwrap();
-            let label = Text::new(text.as_str(), Point::zero(), text_style_small);
+            let label = Text::new(text.as_str(), Point::zero(), text_style_medium);
             let bounds = label.bounding_box();
             label
                 .translate(Point::new(
@@ -265,7 +280,7 @@ pub(crate) fn _draw_static<D: DrawTarget<Color = Rgb565>>(display: &mut D) -> Re
 
         // Centre the text's bounding box on its radial position.
         let label_position = radial_point(label_radius, theta);
-        let label = Text::new(w.as_str(), Point::zero(), text_style_small);
+        let label = Text::new(w.as_str(), Point::zero(), text_style_medium);
         let bounds = label.bounding_box();
 
         let offset = label_position
@@ -278,10 +293,21 @@ pub(crate) fn _draw_static<D: DrawTarget<Color = Rgb565>>(display: &mut D) -> Re
     Text::new(
         "km/h",
         Point::new(SPEED_TEXT_X + 20, SPEED_TEXT_Y + 57),
-        text_style_small,
+        text_style_large,
     )
-    .draw_visible(display)?;
-    Text::new("RPM x1000", Point::new(30, 199), text_style_small).draw_visible(display)?;
+        .draw_visible(display)?;
+    Text::new(
+        "RPM x1000", 
+        Point::new(30, 199), 
+        text_style_small
+    )
+        .draw_visible(display)?;
+    Text::new(
+        "Odo", 
+        Point::new(ODOMETER_READING_X, ODOMETER_READING_Y + 57), 
+        text_style_small
+    )
+        .draw_visible(display)?;
     Ok(())
 }
 
@@ -302,7 +328,8 @@ impl StaticGeometry {
             text: "",
             position: Point::zero(),
         }; 28];
-        let style = MonoTextStyle::new(&FONT_6X10, Rgb565::WHITE);
+        let test_style_medium = MonoTextStyle::new(&FONT_7X13, Rgb565::WHITE);
+        let test_style_large = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
         const RPM_LABELS: [&str; 11] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"];
         const SPEED_LABELS: [&str; 17] = [
             "0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100", "110", "120", "130",
@@ -318,7 +345,7 @@ impl StaticGeometry {
             );
             if step % 2 == 0 {
                 let text = RPM_LABELS[step / 2];
-                let bounds = Text::new(text, Point::zero(), style).bounding_box();
+                let bounds = Text::new(text, Point::zero(), test_style_medium).bounding_box();
                 labels[step / 2] = CachedLabel {
                     text,
                     position: Point::new(x - bounds.size.width as i32 / 2, RPM_INNER_Y as i32 - 14),
@@ -337,8 +364,8 @@ impl StaticGeometry {
             };
             ticks[21 + i] = Line::new(point(RADIUS as f64 + 10.0), point(RADIUS as f64 - 6.0));
             let text = SPEED_LABELS[i];
-            let bounds = Text::new(text, Point::zero(), style).bounding_box();
-            let position = point(RADIUS as f64 + 23.0)
+            let bounds = Text::new(text, Point::zero(), test_style_medium).bounding_box();
+            let position = point(RADIUS as f64 + 24.0)
                 - bounds.top_left
                 - Point::new(bounds.size.width as i32 / 2, bounds.size.height as i32 / 2);
             labels[11 + i] = CachedLabel { text, position };
@@ -362,17 +389,19 @@ impl StaticGeometry {
             tick.into_styled(PrimitiveStyle::with_stroke(Rgb565::WHITE, 1))
                 .draw_visible(target)?;
         }
-        let style = MonoTextStyle::new(&FONT_6X10, Rgb565::WHITE);
+        let text_style_small = MonoTextStyle::new(&FONT_6X10, Rgb565::WHITE);
+        let text_style_medium = MonoTextStyle::new(&FONT_7X13, Rgb565::WHITE);
         for label in &self.labels {
-            Text::new(label.text, label.position, style).draw_visible(target)?;
+            Text::new(label.text, label.position, text_style_medium).draw_visible(target)?;
         }
         Text::new(
             "km/h",
             Point::new(SPEED_TEXT_X + 20, SPEED_TEXT_Y + 57),
-            style,
+            text_style_medium,
         )
         .draw_visible(target)?;
-        Text::new("RPM x1000", Point::new(30, 199), style).draw_visible(target)?;
+        Text::new("RPM x1000", Point::new(30, 199), text_style_small).draw_visible(target)?;
+        Text::new("Odo", Point::new(ODOMETER_READING_X, ODOMETER_READING_Y + 57), text_style_small).draw_visible(target)?;
         Ok(())
     }
 }
@@ -557,29 +586,33 @@ const MENU_ITEMS: [&str; 5] = [
 ];
 
 pub(crate) struct Dashboard {
-    screen: Screen,
-    selection: usize,
-    geometry: StaticGeometry,
-    tip: Option<Point>,
-    speed_hundredths: Option<u32>,
-    rpm_width: u32,
     dirty: [bool; TILE_COUNT],
+    geometry: StaticGeometry,
     in_flight: Option<usize>,
     next_tile: usize,
+    odometer_display_reading: f64,
+    odometer_overall_reading: u64,
+    rpm_width: u32,
+    screen: Screen,
+    selection: usize,
+    speed_hundredths: Option<u32>,
+    tip: Option<Point>,
 }
 impl Dashboard {
     pub(crate) fn new() -> Self {
         // First pass draws the entire scene, including static markings.
         Self {
-            geometry: StaticGeometry::new(),
-            screen: Screen::Gauges,
-            selection: 0,
-            tip: None,
-            speed_hundredths: None,
-            rpm_width: 0,
             dirty: [true; TILE_COUNT],
+            geometry: StaticGeometry::new(),
             in_flight: None,
             next_tile: 0,
+            odometer_display_reading: 0.0,
+            odometer_overall_reading: 0,
+            rpm_width: 0,
+            screen: Screen::Gauges,
+            selection: 0,
+            speed_hundredths: None,
+            tip: None,
         }
     }
     /// UI only: measurement capture and update() continue on every screen.
@@ -730,8 +763,14 @@ impl Dashboard {
             ),
         )
     }
+    pub(crate) fn get_odometer_reading(&self) -> u64 {
+        self.odometer_overall_reading
+    }
+    pub(crate) fn update_overall_odometer(&mut self, odometer_delta_value: u64) {
+        self.odometer_overall_reading += odometer_delta_value;
+    }
     /// Store new values and invalidate affected tiles; does not access SPI.
-    pub(crate) fn update(&mut self, speed_kph: f64, rpm: f64) {
+    pub(crate) fn update(&mut self, speed_kph: f64, rpm: f64, odometer_display_value: f64) {
         let speed_kph = if speed_kph.is_finite() {
             speed_kph.max(0.0)
         } else {
@@ -763,6 +802,7 @@ impl Dashboard {
             ));
             self.rpm_width = width;
         }
+        self.odometer_display_reading = odometer_display_value;
     }
     /// Render and reserve ONE tile. Call finish_tile() only after SPI has drained.
     /// Main/core 0 owns this object; do not update it concurrently from an ISR.
@@ -816,7 +856,7 @@ impl Dashboard {
             let mut text = BufWriter::new(&mut bytes);
             // Fit at most nine glyphs in the available screen area.
             if hundredths <= 99_999_999 {
-                write!(text, "{}.{:02}", hundredths / 100, hundredths % 100).unwrap();
+                write!(text, "{}.{:01}", hundredths / 100, hundredths % 100).unwrap();
             } else {
                 write!(text, "OVR").unwrap();
             }
@@ -827,6 +867,11 @@ impl Dashboard {
             )
             .draw_visible(target)?;
         }
+        let mut bytes = [0u8; 32];
+        let mut text = BufWriter::new(&mut bytes);
+        // Fit at most nine glyphs in the available screen area.
+        write!(text, "{:.2}", self.odometer_display_reading).unwrap();
+        Text::new(text.as_str(), Point::new(ODOMETER_READING_X + 20, ODOMETER_READING_Y + 60), MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE)).draw_visible(target)?;
         Ok(())
     }
 }

@@ -1144,7 +1144,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rp-2350-i2s-output"
+name = "rp-2350-bike_dash"
 version = "0.0.19128"
 dependencies = [
  "cortex-m",
