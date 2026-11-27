@@ -334,8 +334,12 @@ fn main() -> ! {
             let speed_kph = dash_lib::wheel_speed(wheel, sample_now_us);
             if new_pulses > 0 {
                 // add milimeters to the total delta, m * 1_000 mm / m = mm
-                odometer_delta += new_pulses * ((1_000.0 * WHEEL_CIRCUMFERENCE_M) / dash_lib::WHEEL_PULSES_PER_REV) as u64;
-                trip_meter_reading += odometer_delta;
+                let distance_delta_mm = new_pulses
+                    * ((1_000.0 * WHEEL_CIRCUMFERENCE_M)
+                        / dash_lib::WHEEL_PULSES_PER_REV) as u64;
+
+                odometer_delta += distance_delta_mm;
+                trip_meter_reading += distance_delta_mm;
             }
             if odometer_delta >= 100_000 {
                 // this is adding 100 meters or more to the odometer reading and calls a write to memory

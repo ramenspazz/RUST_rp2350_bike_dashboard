@@ -815,7 +815,29 @@ impl Dashboard {
             ));
             self.rpm_width = width;
         }
-        self.odometer_display_reading = odometer_display_value;
+        if self.odometer_display_reading != odometer_display_value {
+            let style = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
+            let position = Point::new(
+                ODOMETER_READING_X + 20,
+                ODOMETER_READING_Y + 60,
+            );
+
+            for value in [
+                self.odometer_display_reading,
+                odometer_display_value,
+            ] {
+                let mut buffer = [0u8; 32];
+                let mut text = BufWriter::new(&mut buffer);
+                write!(text, "{:.2}", value).unwrap();
+
+                let bounds = Text::new(text.as_str(), position, style)
+                    .bounding_box();
+
+                self.mark_gauge_rect(bounds);
+            }
+
+            self.odometer_display_reading = odometer_display_value;
+        }
     }
     /// Render and reserve ONE tile. Call finish_tile() only after SPI has drained.
     /// Main/core 0 owns this object; do not update it concurrently from an ISR.
