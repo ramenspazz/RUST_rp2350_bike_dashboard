@@ -332,11 +332,10 @@ fn main() -> ! {
             let new_pulses = wheel.get_count().wrapping_sub(previous_count);
             previous_count = wheel.get_count();
             let speed_kph = dash_lib::wheel_speed(wheel, sample_now_us);
-// TODO: fix this not to use dt, but instead use a true/false validated pulse state
             if new_pulses > 0 {
                 // add milimeters to the total delta, m * 1_000 mm / m = mm
                 odometer_delta += new_pulses * ((1_000.0 * WHEEL_CIRCUMFERENCE_M) / dash_lib::WHEEL_PULSES_PER_REV) as u64;
-                trip_meter_reading += new_pulses * ((1_000.0 * WHEEL_CIRCUMFERENCE_M) / dash_lib::WHEEL_PULSES_PER_REV) as u64;
+                trip_meter_reading += odometer_delta;
             }
             if odometer_delta >= 100_000 {
                 // this is adding 100 meters or more to the odometer reading and calls a write to memory
@@ -346,14 +345,17 @@ fn main() -> ! {
 
             // set a value to display for the odo meter rating. This is done so the value can easily be
             // converted to any units, or display a trip value
-            let display_value = if true {
+            let display_value_mm = if true {
                 trip_meter_reading
-            }
-            else {
-                dashboard.get_odometer_reading()
+            } else {
+                dashboard.get_odometer_reading() + odometer_delta
             };
 
-            dashboard.update(speed_kph, rpm, display_value as f64 / 1_000.0);
+            dashboard.update(
+                speed_kph,
+                rpm,
+                display_value_mm as f64 / 1_000_000.0,
+            );
 
             let finished_us = delay.get_counter().ticks();
             next_frame_us += DISPLAY_INTERVAL_US;
